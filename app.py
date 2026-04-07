@@ -1,12 +1,11 @@
-import os
-import chainlit as cl
 import logging
-from dotenv import load_dotenv
-from azure.ai.projects import AIProjectClient
+import os
+from typing import Any
+
+import chainlit as cl
+from azure.ai.agents import AgentsClient
 from azure.identity import DefaultAzureCredential
-from azure.ai.projects.models import (
-    MessageRole,
-)
+from dotenv import load_dotenv
 
 # Load environment variables
 load_dotenv()
@@ -15,61 +14,101 @@ load_dotenv()
 logger = logging.getLogger("azure.core.pipeline.policies.http_logging_policy")
 logger.setLevel(logging.WARNING)
 
-AIPROJECT_CONNECTION_STRING = os.getenv("AIPROJECT_CONNECTION_STRING")
 AGENT_ID = os.getenv("AGENT_ID")
-
-# Create an instance of the AIProjectClient using DefaultAzureCredential
-project_client = AIProjectClient.from_connection_string(
-    conn_str=AIPROJECT_CONNECTION_STRING, credential=DefaultAzureCredential()
+PROJECT_ENDPOINT = (
+	os.getenv("PROJECT_ENDPOINT")
+	or os.getenv("AZURE_AI_PROJECT_ENDPOINT")
+	or os.getenv("PROJECT_ENDPOINT_STRING")
 )
 
+
+def _resolve_project_endpoint() -> str:
+	"""Return the Azure AI Foundry project endpoint."""
+	if PROJECT_ENDPOINT:
+		return PROJECT_ENDPOINT
+
+	raise ValueError(
+		"Missing Foundry project endpoint. Set PROJECT_ENDPOINT to a value like "
+		"'https://<resource>.services.ai.azure.com/api/projects/<project-name>'."
+	)
+
+
+def _require_agent_id() -> str:
+	if not AGENT_ID:
+		raise ValueError("Missing AGENT_ID environment variable.")
+	return AGENT_ID
+
+
+def _format_run_error(run: Any) -> str:
+	last_error = getattr(run, "last_error", None)
+	if not last_error:
+		return "Run failed without a detailed error payload."
+
+	if isinstance(last_error, dict):
+		code = last_error.get("code")
+		message = last_error.get("message")
+		if code and message:
+			return f"{code}: {message}"
+		if message:
+			return str(message)
+
+	return str(last_error)
+
+# Create an instance of the AgentsClient for Azure AI Foundry agent runtime operations.
+agents_client = AgentsClient(
+	endpoint=_resolve_project_endpoint(),
+	credential=DefaultAzureCredential(),
+)
 
 # Chainlit setup
 @cl.on_chat_start
 async def on_chat_start():
-    # Create a thread for the agent
-    if not cl.user_session.get("thread_id"):
-        thread = project_client.agents.create_thread()
-
-        cl.user_session.set("thread_id", thread.id)
-        print(f"New Thread ID: {thread.id}")
+	# Create a thread for the agent
+	if not cl.user_session.get("thread_id"):
+		thread = agents_client.threads.create()
+		cl.user_session.set("thread_id", thread.id)
+		print(f"New Thread ID: {thread.id}")
 
 @cl.on_message
 async def on_message(message: cl.Message):
-    thread_id = cl.user_session.get("thread_id")
-    
-    try:
-        # Show thinking message to user
-        msg = await cl.Message("thinking...", author="agent").send()
+	thread_id = cl.user_session.get("thread_id")
 
-        project_client.agents.create_message(
-            thread_id=thread_id,
-            role="user",
-            content=message.content,
-        )
-        
-        # Run the agent to process tne message in the thread
-        run = project_client.agents.create_and_process_run(thread_id=thread_id, agent_id=AGENT_ID)
-        print(f"Run finished with status: {run.status}")
+	try:
+		if not thread_id:
+			thread = agents_client.threads.create()
+			thread_id = thread.id
+			cl.user_session.set("thread_id", thread_id)
 
-        # Check if you got "Rate limit is exceeded.", then you want to increase the token limit
-        if run.status == "failed":
-            raise Exception(run.last_error)
+		msg = await cl.Message(content="thinking...", author="agent").send()
 
-        # Get all messages from the thread
-        messages = project_client.agents.list_messages(thread_id)
+		agents_client.messages.create(
+			thread_id=thread_id,
+			role="user",
+			content=message.content,
+		)
 
-        # Get the last message from the agent
-        last_msg = messages.get_last_text_message_by_role(MessageRole.AGENT)
-        if not last_msg:
-            raise Exception("No response from the model.")
+		run = agents_client.runs.create_and_process(
+			thread_id=thread_id,
+			agent_id=_require_agent_id(),
+		)
+		print(f"Run finished with status: {run.status}")
 
-        msg.content = last_msg.text.value
-        await msg.update()
+		if run.status == "failed":
+			raise RuntimeError(_format_run_error(run))
 
-    except Exception as e:
-        await cl.Message(content=f"Error: {str(e)}").send()
+		last_msg = agents_client.messages.get_last_message_text_by_role(
+			thread_id=thread_id,
+			role="assistant",
+		)
+		if not last_msg:
+			raise RuntimeError("No response from the agent.")
+
+		msg.content = last_msg.text.value
+		await msg.update()
+
+	except Exception as e:
+		await cl.Message(content=f"Error: {str(e)}").send()
 
 if __name__ == "__main__":
-    # Chainlit will automatically run the application
-    pass
+	# Chainlit will automatically run the application
+	pass
