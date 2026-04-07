@@ -1,4 +1,4 @@
-1. git clone -b Deploy-AI-Agent-App-Service https://github.com/robrita/tech-blogs
+1. git clone -b ai-agent-updated https://github.com/dharma-teja-ntt/azure-ai-agent.git
 
 2. copy sample.env to .env and update
 
